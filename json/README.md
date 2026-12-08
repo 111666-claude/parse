@@ -18,6 +18,21 @@ The following initializes a new Parser with io.Reader `r`:
 p := json.NewParser(parse.NewInput(r))
 ```
 
+The default parser is lenient: duplicate object keys are accepted and emitted
+as separate tokens, so `{"a":1,"a":2}` yields both pairs. For configuration
+files and other untrusted input, enable strict mode to reject duplicate keys:
+``` go
+p := json.NewParserOptions(parse.NewInput(r), json.Options{Strict: true})
+```
+
+In strict mode keys are compared by their decoded text, so `{"a":1,"a":2}`
+and `{"a":1,"a":2}` are both rejected, and keys may only repeat across
+different objects, not within the same one. When a duplicate is found, `Next`
+returns `ErrorGrammar` and `Err` reports a `*parse.Error` whose line and column
+point at the offending key; the remaining input is left unconsumed. On input
+without duplicate keys strict mode produces exactly the same tokens in the
+same order as the default parser.
+
 To tokenize until EOF an error, use:
 ``` go
 for {

@@ -2,7 +2,9 @@
 package json
 
 import (
+	"bytes"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/tdewolff/parse/v2"
 )
@@ -78,6 +80,18 @@ func (state State) String() string {
 
 ////////////////////////////////////////////////////////////////
 
+// Options is the set of options that can be passed to NewParserOptions.
+type Options struct {
+	// Strict enables strict decoding. Currently it rejects duplicate object
+	// keys within the same object, comparing the decoded key text so that an
+	// escaped spelling of an earlier key is rejected just like a plain repeat
+	// of it (for example `{"a":1,"\u0061":2}`). Keys are only compared
+	// within the same object, so sibling and nested objects may reuse key
+	// names. The default (non-strict) parser accepts duplicates and keeps its
+	// token order.
+	Strict bool
+}
+
 // Parser is the state for the lexer.
 type Parser struct {
 	r     *parse.Input
@@ -85,13 +99,27 @@ type Parser struct {
 	err   error
 
 	needComma bool
+	strict    bool
+
+	// objects holds the decoded keys already seen in every object currently
+	// being parsed, innermost last. An entry is pushed on '{' and popped on
+	// '}', so keys of sibling and nested objects are kept apart and the keys
+	// of an object are released as soon as its closing brace is consumed.
+	// Arrays do not need an entry, as only object keys are ever recorded.
+	objects []map[string]struct{}
 }
 
 // NewParser returns a new Parser for a given io.Reader.
 func NewParser(r *parse.Input) *Parser {
+	return NewParserOptions(r, Options{})
+}
+
+// NewParserOptions returns a new Parser for a given io.Reader with the given options.
+func NewParserOptions(r *parse.Input, o Options) *Parser {
 	return &Parser{
-		r:     r,
-		state: []State{ValueState},
+		r:      r,
+		state:  []State{ValueState},
+		strict: o.Strict,
 	}
 }
 
@@ -106,6 +134,102 @@ func (p *Parser) Err() error {
 // State returns the state the parser is currently in (ie. which token is expected).
 func (p *Parser) State() State {
 	return p.state[len(p.state)-1]
+}
+
+// pushObject starts a new duplicate-key scope for the object that is about to
+// begin. The key set is allocated lazily on the first key.
+func (p *Parser) pushObject() {
+	p.objects = append(p.objects, nil)
+}
+
+// popObject ends the innermost object scope.
+func (p *Parser) popObject() {
+	if 0 < len(p.objects) {
+		p.objects = p.objects[:len(p.objects)-1]
+	}
+}
+
+// duplicateKey reports whether lexeme, the raw quoted key including the
+// surrounding quotes, decodes to a key that has already been seen in the
+// current object scope. A new key is recorded for later comparisons. When the
+// key is a duplicate, the parser error is set to point at that key and
+// everything from the key onwards is left unconsumed.
+func (p *Parser) duplicateKey(lexeme []byte) bool {
+	if len(p.objects) == 0 {
+		return false
+	}
+	keys := p.objects[len(p.objects)-1]
+	if keys == nil {
+		keys = make(map[string]struct{})
+		p.objects[len(p.objects)-1] = keys
+	}
+	key := decodeKey(lexeme)
+	if _, ok := keys[key]; ok {
+		// Report the position of the opening quote rather than the current
+		// position, which is past the duplicate key. The lexeme still holds
+		// the key and the value after the colon is not touched.
+		p.err = parse.NewError(bytes.NewReader(p.r.Bytes()), p.r.Offset()-len(lexeme), "duplicate object key '%s'", key)
+		return true
+	}
+	keys[key] = struct{}{}
+	return false
+}
+
+// decodeKey decodes a raw JSON string lexeme, quotes included, to its text.
+// Its purpose is to compare keys, so all escapes that may appear in an object
+// key are decoded: \", \\, \/, \b, \f, \n, \r, \t, and \uXXXX including
+// surrogate pairs. Invalid escapes are kept verbatim; the parser does not
+// otherwise validate escapes.
+func decodeKey(lexeme []byte) string {
+	if len(lexeme) < 2 {
+		return string(lexeme)
+	}
+	if len(lexeme) == 2 {
+		return ""
+	}
+	raw := lexeme[1 : len(lexeme)-1]
+	// Fast path: without escapes the raw bytes already are the decoded text.
+	if !bytes.ContainsRune(raw, '\\') {
+		return string(raw)
+	}
+	buf := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c != '\\' || i+1 == len(raw) {
+			buf = append(buf, c)
+			continue
+		}
+		i++
+		switch raw[i] {
+		case '"', '\\', '/':
+			buf = append(buf, raw[i])
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'u':
+			r, n := decodeUnicodeEscape(raw[i+1:])
+			if n == 0 {
+				buf = append(buf, '\\', 'u')
+				continue
+			}
+			i += n
+			if r < utf8.RuneSelf {
+				buf = append(buf, byte(r))
+			} else {
+				buf = utf8.AppendRune(buf, r)
+			}
+		default:
+			buf = append(buf, '\\', raw[i])
+		}
+	}
+	return string(buf)
 }
 
 // Next returns the next Grammar. It returns ErrorGrammar when an error was encountered. Using Err() one can retrieve the error message.
@@ -130,6 +254,9 @@ func (p *Parser) Next() (GrammarType, []byte) {
 		return ErrorGrammar, nil
 	} else if c == '{' {
 		p.state = append(p.state, ObjectKeyState)
+		if p.strict {
+			p.pushObject()
+		}
 		p.r.Move(1)
 		return StartObjectGrammar, p.r.Shift()
 	} else if c == '}' {
@@ -141,6 +268,9 @@ func (p *Parser) Next() (GrammarType, []byte) {
 		p.state = p.state[:len(p.state)-1]
 		if p.state[len(p.state)-1] == ObjectValueState {
 			p.state[len(p.state)-1] = ObjectKeyState
+		}
+		if p.strict {
+			p.popObject()
 		}
 		p.r.Move(1)
 		return EndObjectGrammar, p.r.Shift()
@@ -166,7 +296,11 @@ func (p *Parser) Next() (GrammarType, []byte) {
 			return ErrorGrammar, nil
 		}
 		n := p.r.Pos()
+		if p.strict && p.duplicateKey(p.r.Lexeme()[:n]) {
+			return ErrorGrammar, nil
+		}
 		p.moveWhitespace()
+
 		if c := p.r.Peek(0); c != ':' {
 			p.err = parse.NewErrorLexer(p.r, "expected colon character after object key")
 			return ErrorGrammar, nil
@@ -305,4 +439,50 @@ func (p *Parser) consumeStringToken() bool {
 		p.r.Move(1)
 	}
 	return true
+}
+
+// decodeUnicodeEscape parses four hexadecimal digits at the start of b and
+// returns the rune they encode together with the number of bytes consumed. A
+// \uXXXX escape may be part of a surrogate pair, in which case the following
+// \uXXXX low surrogate is consumed as well and the combined code point is
+// returned. A lone surrogate is treated as a malformed escape and kept verbatim
+// by the caller, so it never compares equal to an unrelated key. On a malformed
+// escape it returns 0, 0.
+func decodeUnicodeEscape(b []byte) (rune, int) {
+	if len(b) < 4 {
+		return 0, 0
+	}
+	r, ok := hex4(b[:4])
+	if !ok {
+		return 0, 0
+	}
+	if 0xD800 <= r && r <= 0xDFFF {
+		// A surrogate is only valid as a pair; a lone one is kept verbatim so
+		// that distinct lone surrogates do not compare equal.
+		if 0xD800 <= r && r <= 0xDBFF && 6 <= len(b) && b[4] == '\\' && b[5] == 'u' && 10 <= len(b) {
+			if low, ok := hex4(b[6:10]); ok && 0xDC00 <= low && low <= 0xDFFF {
+				return 0x10000 + (r-0xD800)<<10 + low - 0xDC00, 10
+			}
+		}
+		return 0, 0
+	}
+	return r, 4
+}
+
+func hex4(b []byte) (rune, bool) {
+	var r rune
+	for _, c := range b {
+		r <<= 4
+		switch {
+		case '0' <= c && c <= '9':
+			r |= rune(c - '0')
+		case 'a' <= c && c <= 'f':
+			r |= rune(c - 'a' + 10)
+		case 'A' <= c && c <= 'F':
+			r |= rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return r, true
 }
