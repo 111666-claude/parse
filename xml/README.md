@@ -95,6 +95,37 @@ func main() {
 }
 ```
 
+## Well-formedness validation
+The Lexer only splits the input into tokens; it accepts mismatched tags and multiple root elements up to EOF. The optional `Validator` wraps a Lexer and checks document well-formedness while streaming, without changing any token data:
+
+- start and end tags are paired with matching names and properly nested
+- the document contains exactly one root element
+- text outside the root element is whitespace only
+- no attribute name is repeated within one start tag
+- comments and processing instructions may occur anywhere outside a tag; CDATA only inside element content; the DOCTYPE at most once and only before the root
+
+Errors are `*xml.ValidationError` values carrying an absolute byte `Offset` plus line and column. DTD validation and entity expansion are not performed.
+
+``` go
+// one-shot form
+if err := xml.Validate(xml.NewLexer(parse.NewInput(r))); err != nil {
+    // handle *xml.ValidationError
+}
+
+// streaming form: the token stream is passed through unchanged
+v := xml.NewValidator(xml.NewLexer(parse.NewInput(r)))
+for {
+    tt, data := v.Next()
+    if tt == xml.ErrorToken {
+        if err := v.Err(); err != io.EOF {
+            // handle *xml.ValidationError, err.(*xml.ValidationError).Offset
+        }
+        return
+    }
+    // ... handle tt and data exactly as with the Lexer
+}
+```
+
 ## License
 Released under the [MIT license](https://github.com/tdewolff/parse/blob/master/LICENSE.md).
 
