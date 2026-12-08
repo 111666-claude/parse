@@ -78,6 +78,14 @@ func (state State) String() string {
 
 ////////////////////////////////////////////////////////////////
 
+// Options is the set of options that can be passed to NewParserOptions.
+type Options struct {
+	// Strict parses exactly one JSON value following RFC 8259: trailing
+	// commas, missing values, unclosed arrays and objects, and any
+	// non-whitespace content after the first value are all rejected.
+	Strict bool
+}
+
 // Parser is the state for the lexer.
 type Parser struct {
 	r     *parse.Input
@@ -85,13 +93,30 @@ type Parser struct {
 	err   error
 
 	needComma bool
+	strict    bool
+
+	// root is true once the first and only top-level value has been returned
+	// fully, used in strict mode to detect trailing content.
+	root bool
 }
 
 // NewParser returns a new Parser for a given io.Reader.
+// The parser is lenient: trailing commas are accepted and an unclosed array or
+// object only surfaces as io.EOF, leaving it up to the caller to decide
+// whether the document is complete.
 func NewParser(r *parse.Input) *Parser {
+	return NewParserOptions(r, Options{})
+}
+
+// NewParserOptions returns a new Parser for a given io.Reader with the given
+// options. With Options.Strict set, the parser requires a single complete JSON
+// value and returns a parse error instead of io.EOF for missing values,
+// unclosed arrays and objects, trailing commas, and trailing content.
+func NewParserOptions(r *parse.Input, o Options) *Parser {
 	return &Parser{
-		r:     r,
-		state: []State{ValueState},
+		r:      r,
+		state:  []State{ValueState},
+		strict: o.Strict,
 	}
 }
 
@@ -113,15 +138,40 @@ func (p *Parser) Next() (GrammarType, []byte) {
 	p.moveWhitespace()
 	c := p.r.Peek(0)
 	state := p.state[len(p.state)-1]
+	if p.strict && p.root {
+		// the top-level value has been returned: only whitespace and EOF may follow
+		if c != 0 {
+			p.err = parse.NewErrorLexer(p.r, "unexpected trailing content after JSON value")
+		} else {
+			p.err = p.r.Err() // io.EOF
+		}
+		return ErrorGrammar, nil
+	}
+	if p.strict && c == 0 && len(p.state) == 1 && !p.needComma {
+		// no top-level value was started: empty or whitespace-only document
+		p.err = parse.NewErrorLexer(p.r, "unexpected end of JSON input: expected value")
+		return ErrorGrammar, nil
+	}
 	if c == ',' {
 		if state != ArrayState && state != ObjectKeyState {
 			p.err = parse.NewErrorLexer(p.r, "unexpected comma character")
+			return ErrorGrammar, nil
+		}
+		if p.strict && !p.needComma {
+			p.err = parse.NewErrorLexer(p.r, "expected value before comma character")
 			return ErrorGrammar, nil
 		}
 		p.r.Move(1)
 		p.moveWhitespace()
 		p.needComma = false
 		c = p.r.Peek(0)
+		if p.strict && (c == ']' || c == '}') {
+			p.err = parse.NewErrorLexer(p.r, "trailing comma character is not allowed")
+			return ErrorGrammar, nil
+		} else if p.strict && c == 0 {
+			p.err = parse.NewErrorLexer(p.r, "expected value after comma character")
+			return ErrorGrammar, nil
+		}
 	}
 	p.r.Skip()
 
@@ -143,6 +193,9 @@ func (p *Parser) Next() (GrammarType, []byte) {
 			p.state[len(p.state)-1] = ObjectKeyState
 		}
 		p.r.Move(1)
+		if p.strict {
+			p.markRoot()
+		}
 		return EndObjectGrammar, p.r.Shift()
 	} else if c == '[' {
 		p.state = append(p.state, ArrayState)
@@ -159,9 +212,16 @@ func (p *Parser) Next() (GrammarType, []byte) {
 			p.state[len(p.state)-1] = ObjectKeyState
 		}
 		p.r.Move(1)
+		if p.strict {
+			p.markRoot()
+		}
 		return EndArrayGrammar, p.r.Shift()
 	} else if state == ObjectKeyState {
 		if c != '"' || !p.consumeStringToken() {
+			if p.strict && c == 0 {
+				p.err = parse.NewErrorLexer(p.r, "unexpected end of JSON input: expected object key")
+				return ErrorGrammar, nil
+			}
 			p.err = parse.NewErrorLexer(p.r, "expected object key to be a quoted string")
 			return ErrorGrammar, nil
 		}
@@ -180,10 +240,19 @@ func (p *Parser) Next() (GrammarType, []byte) {
 			p.state[len(p.state)-1] = ObjectKeyState
 		}
 		if c == '"' && p.consumeStringToken() {
+			if p.strict {
+				p.markRoot()
+			}
 			return StringGrammar, p.r.Shift()
 		} else if p.consumeNumberToken() {
+			if p.strict {
+				p.markRoot()
+			}
 			return NumberGrammar, p.r.Shift()
 		} else if p.consumeLiteralToken() {
+			if p.strict {
+				p.markRoot()
+			}
 			return LiteralGrammar, p.r.Shift()
 		}
 		c := p.r.Peek(0) // pick up movement from consumeStringToken to detect NULL or EOF
@@ -191,11 +260,27 @@ func (p *Parser) Next() (GrammarType, []byte) {
 			p.err = parse.NewErrorLexer(p.r, "unexpected NULL character")
 			return ErrorGrammar, nil
 		} else if c == 0 { // EOF
+			if p.strict {
+				if len(p.state) > 1 {
+					p.err = parse.NewErrorLexer(p.r, "unexpected end of JSON input: unclosed array or object")
+				} else {
+					p.err = parse.NewErrorLexer(p.r, "unexpected end of JSON input: expected value")
+				}
+			}
 			return ErrorGrammar, nil
 		}
 	}
 	p.err = parse.NewErrorLexer(p.r, "unexpected character '%c'", c)
 	return ErrorGrammar, nil
+}
+
+// markRoot flags the top-level value as complete once a scalar or the
+// outermost closing bracket has been returned, so any following non-whitespace
+// byte is reported as trailing content in strict mode.
+func (p *Parser) markRoot() {
+	if len(p.state) == 1 {
+		p.root = true
+	}
 }
 
 ////////////////////////////////////////////////////////////////

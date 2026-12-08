@@ -18,6 +18,18 @@ The following initializes a new Parser with io.Reader `r`:
 p := json.NewParser(parse.NewInput(r))
 ```
 
+By default the parser is lenient: trailing commas are accepted and an unclosed
+array or object only surfaces as `io.EOF`, leaving it up to the caller to
+decide whether the document is complete. For configuration files and signed
+payloads, use `NewParserOptions` with `Options{Strict: true}` to require a
+single complete JSON value (RFC 8259). Strict mode rejects trailing commas,
+missing values, unclosed arrays and objects, an empty document, and any
+non-whitespace content after the first value, returning a `*parse.Error` with a
+deterministic position instead of `io.EOF`.
+``` go
+p := json.NewParserOptions(parse.NewInput(r), json.Options{Strict: true})
+```
+
 To tokenize until EOF an error, use:
 ``` go
 for {
