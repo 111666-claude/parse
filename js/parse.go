@@ -288,6 +288,64 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 				return
 			}
 		}
+	case UsingToken:
+		if !allowDeclaration {
+			p.fail("statement")
+			return
+		}
+		stmt = p.parseUsingStatement(UsingToken)
+		if p.err != nil {
+			return
+		}
+	case AwaitToken:
+		// `await using` declaration, or the ordinary `await` token used as an
+		// AwaitExpression (in async contexts) or as an IdentifierReference.
+		awaitData := p.data
+		p.next() // consume `await`; p.tt is the next significant token
+		if p.tt == UsingToken && !p.prevLT {
+			if !allowDeclaration {
+				p.fail("statement")
+				return
+			} else if !p.await {
+				p.failMessage("await using declaration is only allowed in an async function or module")
+				return
+			}
+			stmt = p.parseUsingStatement(AwaitUsingToken)
+			if p.err != nil {
+				return
+			}
+			break
+		}
+
+		// The `await` token was already consumed; continue with its ordinary meaning.
+		if p.await {
+			// AwaitExpression: await <expression>
+			left := &UnaryExpr{AwaitToken, p.parseExpression(OpUnary)}
+			if p.err != nil {
+				return
+			}
+			stmt = &ExprStmt{p.parseExpressionSuffix(left, OpExpr, OpUnary)}
+			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+				p.fail("expression")
+				return
+			}
+		} else if p.tt == ColonToken {
+			// labelled statement: await: ...
+			p.next()
+			prevDeflt := p.deflt
+			if p.tt == FunctionToken {
+				p.deflt = false
+			}
+			stmt = &LabelledStmt{awaitData, p.parseStmt(true)}
+			p.deflt = prevDeflt
+		} else {
+			// IdentifierReference `await`
+			stmt = &ExprStmt{p.parseIdentifierExpression(OpExpr, awaitData)}
+			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+				p.fail("expression")
+				return
+			}
+		}
 	case IfToken:
 		p.next()
 		if !p.consume("if statement", OpenParenToken) {
@@ -834,6 +892,24 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 		tt := p.tt
 		p.next()
 		exportStmt.Decl = p.parseVarDecl(tt, false)
+	} else if p.tt == UsingToken {
+		p.next() // consume `using`
+		exportStmt.Decl = p.parseUsingDecl(UsingToken)
+		if p.err != nil {
+			return
+		}
+	} else if p.tt == AwaitToken {
+		p.next() // consume `await`
+		if p.tt == UsingToken && !p.prevLT {
+			p.next() // consume `using`
+			exportStmt.Decl = p.parseUsingDecl(AwaitUsingToken)
+			if p.err != nil {
+				return
+			}
+		} else {
+			p.fail("export statement", MulToken, OpenBraceToken, VarToken, LetToken, ConstToken, UsingToken, AwaitToken, FunctionToken, AsyncToken, ClassToken, DefaultToken)
+			return
+		}
 	} else if p.tt == FunctionToken {
 		exportStmt.Decl = p.parseFuncDecl()
 	} else if p.tt == AsyncToken { // async function
@@ -902,6 +978,113 @@ func (p *Parser) parseVarDecl(tt TokenType, canBeHoisted bool) (varDecl *VarDecl
 			return
 		} else if tt == ConstToken && (p.in || !p.in && p.tt != OfToken && p.tt != InToken) {
 			p.fail("const statement", EqToken)
+		}
+
+		varDecl.List = append(varDecl.List, bindingElement)
+		if p.tt == CommaToken {
+			p.next()
+		} else {
+			break
+		}
+	}
+	return
+}
+
+// isUsingBindingStart reports whether tt can start a UsingBinding, i.e. a
+// BindingIdentifier or BindingPattern.
+func (p *Parser) isUsingBindingStart(tt TokenType) bool {
+	return IsIdentifier(tt) || tt == YieldToken || tt == AwaitToken || tt == OpenBracketToken || tt == OpenBraceToken
+}
+
+// parseUsingStatement parses a statement starting at the contextual `using`
+// keyword (p.tt must be UsingToken). kind is UsingToken for `using`, or
+// AwaitUsingToken when the caller has already consumed the `await` prefix of
+// `await using`.
+//
+// `using` is a contextual keyword rather than a reserved word: it starts a
+// using declaration only when a binding follows on the same line (no line
+// terminator after `using`). Otherwise it is parsed as an ordinary identifier
+// expression, preserving a leading `await` for the AwaitUsingToken kind. This
+// keeps `using;`, `using.foo`, `using(x)`, and `using\nx = 1` working as before.
+func (p *Parser) parseUsingStatement(kind TokenType) IStmt {
+	context := "using declaration"
+	if kind == AwaitUsingToken {
+		context = "await using declaration"
+	}
+
+	using := p.data
+	p.next() // consume `using`; p.tt is the first token after it
+	if kind == UsingToken && p.tt == ColonToken {
+		// labelled statement: using: ... (only when `using` starts the statement)
+		p.next()
+		prevDeflt := p.deflt
+		if p.tt == FunctionToken {
+			p.deflt = false
+		}
+		body := p.parseStmt(true)
+		p.deflt = prevDeflt
+		return &LabelledStmt{using, body}
+	}
+	if !p.prevLT && p.isUsingBindingStart(p.tt) {
+		varDecl := p.parseUsingDecl(kind)
+		if p.err != nil {
+			return nil
+		}
+		if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+			p.fail(context)
+			return nil
+		}
+		return varDecl
+	}
+
+	// `using` is used as an ordinary identifier in expression position.
+	var stmt IStmt
+	if kind == AwaitUsingToken {
+		// The `await` prefix was already consumed by the caller, so rebuild
+		// the AwaitExpression `await using...` instead of dropping the prefix.
+		usingExpr := p.parseIdentifierExpression(OpUnary, using)
+		if p.err != nil {
+			return nil
+		}
+		left := &UnaryExpr{AwaitToken, usingExpr}
+		stmt = &ExprStmt{p.parseExpressionSuffix(left, OpExpr, OpUnary)}
+	} else {
+		stmt = &ExprStmt{p.parseIdentifierExpression(OpExpr, using)}
+	}
+	if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+		p.fail("expression")
+		return nil
+	}
+	return stmt
+}
+
+// parseUsingDecl parses the binding list of a `using` or `await using`
+// declaration. The caller must have consumed the `using` keyword (and `await`
+// for AwaitUsingToken), with p.tt at the first binding token. Unlike var/let/
+// const, every UsingBinding requires an initializer.
+func (p *Parser) parseUsingDecl(kind TokenType) (varDecl *VarDecl) {
+	context := "using declaration"
+	if kind == AwaitUsingToken {
+		context = "await using declaration"
+	}
+	varDecl = &VarDecl{
+		TokenType: kind,
+		Scope:     p.scope,
+	}
+	for {
+		bindingElement := BindingElement{}
+		bindingElement.Binding = p.parseBinding(LexicalDecl)
+		if p.err != nil {
+			return
+		}
+		if p.tt != EqToken {
+			p.fail(context, EqToken)
+			return
+		}
+		p.next()
+		bindingElement.Default = p.parseExpression(OpAssign)
+		if p.err != nil {
+			return
 		}
 
 		varDecl.List = append(varDecl.List, bindingElement)

@@ -168,7 +168,14 @@ const (
 	SetToken
 	StaticToken
 	TargetToken
+	UsingToken
 )
+
+// Parser-only declaration kind for `await using` declarations. The lexer never
+// returns this token: `await` and `using` are separate tokens. It is stored as
+// VarDecl.TokenType so that the AST and its JavaScript output distinguish
+// `await using` from plain `using` and from const/let/var.
+const AwaitUsingToken TokenType = 0x2000
 
 // IsNumeric return true if token is numeric.
 func IsNumeric(tt TokenType) bool {
@@ -322,6 +329,7 @@ var identifierBytes = [][]byte{
 	[]byte("set"),
 	[]byte("static"),
 	[]byte("target"),
+	[]byte("using"),
 }
 
 // Bytes returns the string representation of a TokenType.
@@ -359,6 +367,8 @@ func (tt TokenType) Bytes() []byte {
 		return []byte("RegExp")
 	case PrivateIdentifierToken:
 		return []byte("PrivateIdentifier")
+	case AwaitUsingToken:
+		return []byte("await using")
 	case NumericToken:
 		return []byte("Numeric")
 	case DecimalToken:
