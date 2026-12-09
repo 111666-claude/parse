@@ -13,6 +13,8 @@ var wsBytes = []byte(" ")
 var colonBytes = []byte(":")
 var endBytes = []byte("}")
 var emptyBytes = []byte("")
+var containerName = []byte("container")
+var scopeName = []byte("scope")
 
 // GrammarType determines the type of grammar.
 type GrammarType uint32
@@ -245,6 +247,9 @@ func (p *Parser) parseAtRule() GrammarType {
 		}
 	}
 	atRule := ToHash(atRuleName[1:])
+	name := atRuleName[1:]
+	isContainer := bytes.Equal(name, containerName)
+	isScope := bytes.Equal(name, scopeName)
 
 	first := true
 	skipWS := false
@@ -255,6 +260,13 @@ func (p *Parser) parseAtRule() GrammarType {
 				p.state = append(p.state, (*Parser).parseAtRuleDeclarationList)
 			} else if atRule == Document || atRule == Keyframes || atRule == Layer || atRule == Media || atRule == Supports {
 				p.state = append(p.state, (*Parser).parseAtRuleRuleList)
+			} else if isContainer {
+				// @container has the same rule-list grammar as @media: nested
+				// rulesets, declarations and grouping at-rules inside its block.
+				p.state = append(p.state, (*Parser).parseAtRuleContainerList)
+			} else if isScope {
+				// @scope mixes direct declarations with nested sub-rules.
+				p.state = append(p.state, (*Parser).parseAtRuleScopeList)
 			} else {
 				p.state = append(p.state, (*Parser).parseAtRuleUnknown)
 			}
@@ -307,6 +319,46 @@ func (p *Parser) parseAtRuleRuleList() GrammarType {
 	}
 }
 
+// parseAtRuleContainerList parses the rule list of an @container block. It emits
+// the same grammar events as parseAtRuleRuleList (BeginRuleset/Declaration/
+// EndRuleset and EndAtRule), but an input truncated before the closing brace is
+// reported as a parse error instead of being closed implicitly at EOF.
+func (p *Parser) parseAtRuleContainerList() GrammarType {
+	if p.tt == RightBraceToken {
+		p.state = p.state[:len(p.state)-1]
+		return EndAtRuleGrammar
+	} else if p.tt == ErrorToken {
+		p.state = p.state[:len(p.state)-1]
+		p.err, p.errPos = "unexpected end of input in @container block", p.l.r.Offset()
+		return ErrorGrammar
+	} else if p.tt == AtKeywordToken {
+		return p.parseAtRule()
+	}
+	return p.parseQualifiedRule()
+}
+
+// parseAtRuleScopeList parses the block of an @scope rule. The block is a rule
+// list that may mix direct declarations (eg. "color: red;") with nested
+// qualified rules (eg. ".card { width: 2px }") and nested at-rules. Direct
+// declarations and the selector prefix of a sub-rule are parsed by
+// parseDeclarationList, which emits a BeginRuleset when it encounters the
+// opening brace of a nested rule, matching the nested-rule behavior of style
+// rules. A truncated block is reported as a parse error.
+func (p *Parser) parseAtRuleScopeList() GrammarType {
+	for p.tt == SemicolonToken {
+		p.tt, p.data = p.popToken(false)
+	}
+	if p.tt == RightBraceToken {
+		p.state = p.state[:len(p.state)-1]
+		return EndAtRuleGrammar
+	} else if p.tt == ErrorToken {
+		p.state = p.state[:len(p.state)-1]
+		p.err, p.errPos = "unexpected end of input in @scope block", p.l.r.Offset()
+		return ErrorGrammar
+	}
+	return p.parseDeclarationList()
+}
+
 func (p *Parser) parseAtRuleDeclarationList() GrammarType {
 	for p.tt == SemicolonToken {
 		p.tt, p.data = p.popToken(false)
@@ -327,7 +379,8 @@ func (p *Parser) parseAtRuleUnknown() GrammarType {
 	}
 	if p.tt == LeftParenthesisToken || p.tt == LeftBraceToken || p.tt == LeftBracketToken || p.tt == FunctionToken {
 		p.level++
-	} else if p.tt == RightParenthesisToken || p.tt == RightBraceToken || p.tt == RightBracketToken {
+	} else if (p.tt == RightParenthesisToken || p.tt == RightBraceToken || p.tt == RightBracketToken) && 0 < p.level {
+		// a closing token without its opening one must not drop the level below zero
 		p.level--
 	}
 	return TokenGrammar
@@ -490,7 +543,8 @@ func (p *Parser) parseDeclarationError(tt TokenType, data []byte) GrammarType {
 			return ErrorGrammar
 		} else if tt == LeftParenthesisToken || tt == LeftBraceToken || tt == LeftBracketToken || tt == FunctionToken {
 			p.level++
-		} else if tt == RightParenthesisToken || tt == RightBraceToken || tt == RightBracketToken {
+		} else if (tt == RightParenthesisToken || tt == RightBraceToken || tt == RightBracketToken) && 0 < p.level {
+			// a closing token without its opening one (the offending token of the error) is not a level
 			p.level--
 		}
 
