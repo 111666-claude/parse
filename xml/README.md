@@ -95,6 +95,35 @@ func main() {
 }
 ```
 
+## NamespaceReader
+The `NamespaceReader` wraps a `Lexer` and resolves element and attribute names into
+namespace-expanded `{URI, Local}` names following the Namespaces in XML 1.0 specification.
+Namespace declarations take effect on the start tag that carries them and are restored
+when that element closes; the default namespace applies only to unprefixed elements,
+never to unprefixed attributes. Unbound prefixes, illegal rebindings and duplicate
+expanded attribute names in one start tag return a locatable `*parse.Error`. The
+underlying `Lexer` stays available through `Lexer()` with its original token and error
+interface.
+
+``` go
+l := xml.NewNamespaceReader(parse.NewInput(r))
+for {
+	ev := l.Next()
+	if ev.Type == xml.ErrorEvent {
+		break // l.Err() is io.EOF at the end of the input
+	}
+	switch ev.Type {
+	case xml.StartElementEvent:
+		fmt.Println("Start", ev.Name.URI, ev.Name.Local)
+		for _, attr := range ev.Attrs {
+			fmt.Println("Attr", attr.Name.URI, attr.Name.Local, "=", string(attr.Value))
+		}
+	case xml.EndElementEvent:
+		fmt.Println("End", ev.Name.URI, ev.Name.Local)
+	}
+}
+```
+
 ## License
 Released under the [MIT license](https://github.com/tdewolff/parse/blob/master/LICENSE.md).
 
