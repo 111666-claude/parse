@@ -92,6 +92,45 @@ func main() {
 }
 ```
 
+## Character references
+
+The raw `Lexer` never decodes character references: `Text` and `AttrVal` keep
+`&amp;`, `&#x1F600;` and other references as in the source. Use the optional
+`EntityLexer` event layer when callers need the semantic text. It emits the same
+token types and raw token bytes as `Lexer`, while `Text` and `AttrVal` return
+decoded values (quote delimiters are stripped from attribute values):
+
+``` go
+l := html.NewEntityLexer(parse.NewInputString(`<p title="&amp; &copycat">A &amp; B &#x1F600;</p>`))
+for {
+	tt, _ := l.Next()
+	if tt == html.ErrorToken {
+		break
+	}
+	switch tt {
+	case html.AttributeToken:
+		fmt.Println(string(l.AttrKey()), string(l.AttrVal())) // title & &copycat
+	case html.TextToken:
+		fmt.Println(string(l.Text()))                          // A & B 😀
+	}
+}
+```
+
+Decoding follows the HTML character reference rules: the full named reference
+table (including the legacy semicolon-less identifiers) and decimal/hexadecimal
+numeric references, with the numeric replacement table and U+FFFD substitution
+for illegal code points. In attributes, a semicolon-less named reference
+followed by an ASCII alphanumeric or `=` is left literal (so `&copycat` stays
+intact), while quoted and unquoted attributes are handled alike. Text inside
+`script`/`style`/`xmp`/`iframe`/`plaintext`, CDATA sections and comments is not
+decoded. The raw values remain available through `l.Lexer.Text`,
+`l.Lexer.AttrVal`, `l.RawText` and `l.RawAttrVal`.
+
+For decoding a standalone segment there is `DecodeCharacterReferences(b, attribute)`,
+and `EntityDecoder` / `NewEntityReader` provide chunk-safe streaming decoding so
+that byte-at-a-time readers and references or UTF-8 sequences split across
+chunks yield the same result as decoding the whole segment.
+
 ## License
 Released under the [MIT license](https://github.com/tdewolff/parse/blob/master/LICENSE.md).
 
