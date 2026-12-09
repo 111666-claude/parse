@@ -164,6 +164,52 @@ func main() {
 }
 ```
 
+### Comment preservation
+
+By default the parser keeps its historical behavior: comments at the top
+level of a stylesheet are returned as `CommentGrammar`, while comments inside
+rule blocks and declaration lists are skipped. This is sufficient for
+minification but loses source order for a style editor.
+
+To deliver comments in input position, enable the explicit comment
+preservation mode with `NewParserWithComments` (or `NewParserOptions` with
+`Options.KeepComments`, or set `Parser.KeepComments = true` before the first
+`Next` call):
+
+``` go
+p := css.NewParserWithComments(parse.NewInputString("/* outer */ h1 { color:red; /* inner */ width:2px }"), false)
+for {
+    gt, _, data := p.Next()
+    if gt == css.ErrorGrammar {
+        break
+    }
+    switch gt {
+    case css.CommentGrammar:
+        // data is the full comment lexeme, e.g. "/* inner */"
+        fmt.Println("comment:", string(data))
+    case css.DeclarationGrammar:
+        // data is the property name; p.Values() holds the value tokens
+        fmt.Println("declaration:", string(data))
+    default:
+        // BeginRulesetGrammar / EndRulesetGrammar / ...
+    }
+}
+// comment: /* outer */
+// declaration: color
+// comment: /* inner */
+// declaration: width
+```
+
+In this mode comments outside rules, inside rule blocks, between declarations
+and inside nested at-rules such as `@media` are emitted as `CommentGrammar`
+units in input order. Comments glued to a selector, at-rule prelude, property
+name, colon or value are not merged into neighboring tokens: they remain
+`CommentToken` entries in the owning grammar's `Values()` slice at their
+original position. Semicolons and braces inside comment text never change the
+parsing level, and an unterminated comment is delivered with its remaining
+bytes and ends the stream with the usual `io.EOF` error semantics. The default
+`NewParser` mode and all existing grammar output are unchanged.
+
 ## License
 Released under the [MIT license](https://github.com/tdewolff/parse/blob/master/LICENSE.md).
 

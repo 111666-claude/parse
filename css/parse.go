@@ -93,23 +93,67 @@ type Parser struct {
 	prevEnd      bool
 	prevComment  bool
 	isStylesheet bool
+
+	// KeepComments enables explicit comment preservation. When true, comments
+	// at grammar boundaries are returned as CommentGrammar in input order and
+	// comments inside a selector, at-rule prelude or declaration value are
+	// retained in Values() at their original position. It must be set before
+	// the first call to Next. The default (false) keeps the historical
+	// behavior where only top-level stylesheet comments are delivered.
+	KeepComments bool
+}
+
+// Options configures a Parser.
+type Options struct {
+	// Inline specifies that the input is the contents of an inline style
+	// attribute rather than a complete stylesheet.
+	Inline bool
+
+	// KeepComments enables explicit comment preservation. See Parser.KeepComments.
+	KeepComments bool
 }
 
 // NewParser returns a new CSS parser from an io.Reader. isInline specifies whether this is an inline style attribute.
+//
+// The default mode preserves the historical behavior: comments at the top
+// level of a stylesheet are returned as CommentGrammar, while comments inside
+// rules and declaration lists are skipped. Use NewParserOptions with
+// Options.KeepComments or NewParserWithComments to deliver comments at every
+// position in input order.
 func NewParser(r *parse.Input, isInline bool) *Parser {
-	l := NewLexer(r)
+	return NewParserOptions(r, Options{Inline: isInline})
+}
+
+// NewParserOptions returns a new CSS parser configured with opts.
+func NewParserOptions(r *parse.Input, opts Options) *Parser {
 	p := &Parser{
-		l:     l,
-		state: make([]State, 0, 4),
+		l:            NewLexer(r),
+		state:        make([]State, 0, 4),
+		KeepComments: opts.KeepComments,
 	}
 
-	if isInline {
+	if opts.Inline {
 		p.state = append(p.state, (*Parser).parseDeclarationList)
 	} else {
 		p.state = append(p.state, (*Parser).parseStylesheet)
 		p.isStylesheet = true
 	}
 	return p
+}
+
+// NewParserWithComments returns a new CSS parser with explicit comment
+// preservation enabled. isInline specifies whether the input is the contents
+// of an inline style attribute.
+//
+// In this mode comments outside rules, inside rule blocks, between
+// declarations and inside nested at-rules (such as @media) are delivered as
+// CommentGrammar units in input order. Comments within a selector, at-rule
+// prelude or declaration value are kept as CommentToken entries in the
+// grammar's Values() slice at their original position. Semicolons and braces
+// inside comment text never affect parsing levels because comments are
+// consumed as a single lexer token.
+func NewParserWithComments(r *parse.Input, isInline bool) *Parser {
+	return NewParserOptions(r, Options{Inline: isInline, KeepComments: true})
 }
 
 // HasParseError returns true if there is a parse error (and not a read error).
@@ -136,6 +180,9 @@ func (p *Parser) Next() (GrammarType, TokenType, []byte) {
 	} else {
 		p.tt, p.data = p.popToken(true)
 	}
+	if p.KeepComments && p.tt == CommentToken {
+		return CommentGrammar, p.tt, p.data
+	}
 	gt := p.state[len(p.state)-1](p)
 	return gt, p.tt, p.data
 }
@@ -154,18 +201,26 @@ func (p *Parser) popToken(allowComment bool) (TokenType, []byte) {
 	p.prevWS = false
 	p.prevComment = false
 	tt, data := p.l.Next()
-	for !p.keepWS && tt == WhitespaceToken || tt == CommentToken {
-		if tt == WhitespaceToken {
+	for {
+		if !p.keepWS && tt == WhitespaceToken {
 			p.prevWS = true
-		} else {
-			p.prevComment = true
-			if allowComment && len(p.state) == 1 {
-				break
-			}
+			tt, data = p.l.Next()
+			continue
 		}
-		tt, data = p.l.Next()
+		if tt == CommentToken {
+			p.prevComment = true
+			if p.KeepComments || (allowComment && len(p.state) == 1) {
+				// In comment-preservation mode comments are returned to the
+				// caller, which delivers them as CommentGrammar or keeps them
+				// in the current grammar's token buffer. In the default mode
+				// only top-level stylesheet comments are delivered.
+				return tt, data
+			}
+			tt, data = p.l.Next()
+			continue
+		}
+		return tt, data
 	}
-	return tt, data
 }
 
 func (p *Parser) initBuf() {
@@ -195,10 +250,16 @@ func (p *Parser) parseStylesheet() GrammarType {
 
 func (p *Parser) parseDeclarationList() GrammarType {
 	if p.tt == CommentToken {
+		if p.KeepComments {
+			return CommentGrammar
+		}
 		p.tt, p.data = p.popToken(false)
 	}
 	for p.tt == SemicolonToken {
 		p.tt, p.data = p.popToken(false)
+		if p.KeepComments && p.tt == CommentToken {
+			return CommentGrammar
+		}
 	}
 
 	// IE hack: *color:red;
@@ -406,7 +467,7 @@ func (p *Parser) parseDeclaration() GrammarType {
 		if (tt == SemicolonToken || tt == RightBraceToken) && p.level == 0 || tt == ErrorToken {
 			// regular declaration
 			i := 1
-			for i < len(p.buf) && p.buf[i].TokenType == WhitespaceToken {
+			for i < len(p.buf) && (p.buf[i].TokenType == WhitespaceToken || (p.KeepComments && p.buf[i].TokenType == CommentToken)) {
 				i++
 			}
 			if len(p.buf) == i || p.buf[i].TokenType != ColonToken {
@@ -417,10 +478,25 @@ func (p *Parser) parseDeclaration() GrammarType {
 				return p.parseDeclarationError(tt, data)
 			}
 
+			// Comments between the property name and the colon are part of the
+			// declaration's token stream; keep them in Values() instead of
+			// discarding them together with the property and colon prefix.
+			var prefixComments []Token
+			if p.KeepComments {
+				for _, tok := range p.buf[1:i] {
+					if tok.TokenType == CommentToken {
+						prefixComments = append(prefixComments, tok)
+					}
+				}
+			}
+
 			// remove superfluous whitespace
 			p.buf = p.buf[i+1:]
 			for 0 < len(p.buf) && p.buf[0].TokenType == WhitespaceToken {
 				p.buf = p.buf[1:]
+			}
+			if 0 < len(prefixComments) {
+				p.buf = append(prefixComments, p.buf...)
 			}
 			var j int
 			for i := 0; i < len(p.buf); {
@@ -507,7 +583,13 @@ func (p *Parser) parseDeclarationError(tt TokenType, data []byte) GrammarType {
 
 func (p *Parser) parseCustomProperty() GrammarType {
 	p.initBuf()
-	if tt, data := p.popToken(false); tt != ColonToken {
+	tt, data := p.popToken(false)
+	for p.KeepComments && tt == CommentToken {
+		// Comments between the custom property name and its colon are not
+		// part of the raw value; skip them so the colon is still found.
+		tt, data = p.popToken(false)
+	}
+	if tt != ColonToken {
 		p.l.r.Move(-len(data))
 		p.err, p.errPos = "expected colon in custom property", p.l.r.Offset()
 		p.l.r.Move(len(data))
