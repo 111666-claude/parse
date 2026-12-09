@@ -85,6 +85,7 @@ type Parser struct {
 	err   error
 
 	needComma bool
+	comments  bool
 }
 
 // NewParser returns a new Parser for a given io.Reader.
@@ -92,6 +93,16 @@ func NewParser(r *parse.Input) *Parser {
 	return &Parser{
 		r:     r,
 		state: []State{ValueState},
+	}
+}
+
+// NewParserComments returns a new Parser for a given io.Reader. When comments is true, line comments (// until a newline or EOF) and block comments (/* until */) are accepted outside of strings and treated as whitespace. A single '/' remains an unexpected character.
+// When comments is false the behavior is identical to NewParser, which strictly follows the JSON specification and rejects comments.
+func NewParserComments(r *parse.Input, comments bool) *Parser {
+	return &Parser{
+		r:        r,
+		state:    []State{ValueState},
+		comments: comments,
 	}
 }
 
@@ -111,6 +122,9 @@ func (p *Parser) State() State {
 // Next returns the next Grammar. It returns ErrorGrammar when an error was encountered. Using Err() one can retrieve the error message.
 func (p *Parser) Next() (GrammarType, []byte) {
 	p.moveWhitespace()
+	if p.err != nil {
+		return ErrorGrammar, nil
+	}
 	c := p.r.Peek(0)
 	state := p.state[len(p.state)-1]
 	if c == ',' {
@@ -120,6 +134,9 @@ func (p *Parser) Next() (GrammarType, []byte) {
 		}
 		p.r.Move(1)
 		p.moveWhitespace()
+		if p.err != nil {
+			return ErrorGrammar, nil
+		}
 		p.needComma = false
 		c = p.r.Peek(0)
 	}
@@ -167,6 +184,9 @@ func (p *Parser) Next() (GrammarType, []byte) {
 		}
 		n := p.r.Pos()
 		p.moveWhitespace()
+		if p.err != nil {
+			return ErrorGrammar, nil
+		}
 		if c := p.r.Peek(0); c != ':' {
 			p.err = parse.NewErrorLexer(p.r, "expected colon character after object key")
 			return ErrorGrammar, nil
@@ -206,11 +226,59 @@ The following functions follow the specifications at http://json.org/
 
 func (p *Parser) moveWhitespace() {
 	for {
-		if c := p.r.Peek(0); c != ' ' && c != '\n' && c != '\r' && c != '\t' {
-			break
+		if c := p.r.Peek(0); c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+			p.r.Move(1)
+			continue
 		}
-		p.r.Move(1)
+		if p.comments && p.consumeComment() {
+			if p.err != nil {
+				return
+			}
+			continue
+		}
+		break
 	}
+}
+
+// consumeComment skips a line or block comment at the current position.
+// It returns true when a comment was consumed and false for any other
+// character (including a single '/'). On an unterminated block comment it
+// sets p.err at the position of the opening '/' and returns false.
+func (p *Parser) consumeComment() bool {
+	if p.r.Peek(0) != '/' {
+		return false
+	}
+	switch p.r.Peek(1) {
+	case '/':
+		p.r.Move(2)
+		for {
+			c := p.r.Peek(0)
+			// leave the line terminator, if any, for moveWhitespace so CRLF is
+			// handled the same way as elsewhere in the input
+			if c == '\n' || c == '\r' || c == 0 && p.r.Err() != nil {
+				break
+			}
+			p.r.Move(1)
+		}
+		return true
+	case '*':
+		mark := p.r.Pos()
+		p.r.Move(2)
+		for {
+			c := p.r.Peek(0)
+			if c == '*' && p.r.Peek(1) == '/' {
+				p.r.Move(2)
+				return true
+			} else if c == 0 && p.r.Err() != nil {
+				// report the unterminated comment at its opening token
+				p.r.Rewind(mark)
+				p.err = parse.NewErrorLexer(p.r, "unexpected EOF in comment")
+				return false
+			}
+			p.r.Move(1)
+		}
+	}
+	return false
 }
 
 func (p *Parser) consumeLiteralToken() bool {

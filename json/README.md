@@ -31,6 +31,17 @@ for {
 }
 ```
 
+### Comments
+The JSON specification does not allow comments, so `NewParser` rejects any `/`.
+To accept line comments (`//` until a newline or EOF) and block comments
+(`/*` until `*/`) outside of strings and treat them as whitespace, use
+`NewParserComments`:
+``` go
+p := json.NewParserComments(parse.NewInput(r), true) // true enables comments
+```
+Passing `false` is identical to `NewParser`. An unterminated block comment
+returns `ErrorGrammar` with a positioned error instead of being swallowed.
+
 All grammars:
 ``` go
 ErrorGrammar       GrammarType = iota // extra grammar when errors occur
