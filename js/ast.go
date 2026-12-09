@@ -1665,6 +1665,32 @@ func (n FuncDecl) JS(w io.Writer) {
 	n.Body.JS(w)
 }
 
+// Decorator is a TC39 class decorator of the form @expression. Decorators are
+// only valid on class declarations/expressions and class elements (methods,
+// fields, and accessors); the parser rejects decorators in other positions.
+type Decorator struct {
+	Expr IExpr
+}
+
+func (n *Decorator) String() string {
+	return "@" + n.Expr.String()
+}
+
+// JS writes JavaScript to writer.
+func (n *Decorator) JS(w io.Writer) {
+	w.Write([]byte("@"))
+	n.Expr.JS(w)
+}
+
+// writeDecorators writes the decorators in source order, each on its own line
+// so that they stay attached to the following class or class element.
+func writeDecoratorsJS(w io.Writer, decorators []*Decorator) {
+	for _, decorator := range decorators {
+		decorator.JS(w)
+		w.Write([]byte("\n"))
+	}
+}
+
 // ClassElementName is either a private method/field or a property name for a method/field.
 type ClassElementName struct {
 	PropertyName
@@ -1690,18 +1716,22 @@ func (n ClassElementName) JS(w io.Writer) {
 
 // MethodDecl is a method definition in a class declaration.
 type MethodDecl struct {
-	Static    bool
-	Async     bool
-	Generator bool
-	Get       bool
-	Set       bool
-	Name      ClassElementName
-	Params    Params
-	Body      BlockStmt
+	Static     bool
+	Async      bool
+	Generator  bool
+	Get        bool
+	Set        bool
+	Decorators []*Decorator // can be nil
+	Name       ClassElementName
+	Params     Params
+	Body       BlockStmt
 }
 
 func (n MethodDecl) String() string {
 	s := ""
+	for _, decorator := range n.Decorators {
+		s += " " + decorator.String()
+	}
 	if n.Static {
 		s += " static"
 	}
@@ -1723,6 +1753,7 @@ func (n MethodDecl) String() string {
 
 // JS writes JavaScript to writer.
 func (n MethodDecl) JS(w io.Writer) {
+	writeDecoratorsJS(w, n.Decorators)
 	writen := false
 	if n.Static {
 		w.Write([]byte("static"))
@@ -1768,13 +1799,17 @@ func (n MethodDecl) JS(w io.Writer) {
 
 // Field is a field definition in a class declaration.
 type Field struct {
-	Static bool
-	Name   ClassElementName
-	Init   IExpr // can be nil
+	Static     bool
+	Decorators []*Decorator // can be nil
+	Name       ClassElementName
+	Init       IExpr // can be nil
 }
 
 func (n Field) String() string {
 	s := "Field("
+	for _, decorator := range n.Decorators {
+		s += decorator.String() + " "
+	}
 	if n.Static {
 		s += "static "
 	}
@@ -1787,6 +1822,7 @@ func (n Field) String() string {
 
 // JS writes JavaScript to writer.
 func (n Field) JS(w io.Writer) {
+	writeDecoratorsJS(w, n.Decorators)
 	if n.Static {
 		w.Write([]byte("static "))
 	}
@@ -1829,15 +1865,21 @@ func (n ClassElement) JS(w io.Writer) {
 
 // ClassDecl is a class declaration.
 type ClassDecl struct {
-	Name    *Var  // can be nil
-	Extends IExpr // can be nil
-	List    []ClassElement
-	Scope   // for private elements
+	Name       *Var         // can be nil
+	Extends    IExpr        // can be nil
+	Decorators []*Decorator // can be nil
+	List       []ClassElement
+	Scope      // for private elements
 }
 
 func (n ClassDecl) String() string {
 	var s strings.Builder
-	s.WriteString("Decl(class")
+	s.WriteString("Decl(")
+	for _, decorator := range n.Decorators {
+		s.WriteString(decorator.String())
+		s.WriteString(" ")
+	}
+	s.WriteString("class")
 	if n.Name != nil {
 		s.WriteString(" " + string(n.Name.Data))
 	}
@@ -1852,6 +1894,7 @@ func (n ClassDecl) String() string {
 
 // JS writes JavaScript to writer.
 func (n ClassDecl) JS(w io.Writer) {
+	writeDecoratorsJS(w, n.Decorators)
 	w.Write([]byte("class"))
 	if n.Name != nil {
 		w.Write([]byte(" "))

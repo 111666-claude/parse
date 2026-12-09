@@ -32,6 +32,9 @@ type Parser struct {
 	allowDirectivePrologue         bool
 	comments                       []IStmt
 
+	// errOffset, when non-negative, overrides the source offset reported for p.err.
+	errOffset int
+
 	stmtLevel int
 	exprLevel int
 
@@ -42,11 +45,12 @@ type Parser struct {
 func Parse(r *parse.Input, o Options) (*AST, error) {
 	ast := &AST{}
 	p := &Parser{
-		l:     NewLexer(r),
-		o:     o,
-		tt:    WhitespaceToken, // trick so that next() works
-		in:    true,
-		await: true,
+		l:         NewLexer(r),
+		o:         o,
+		tt:        WhitespaceToken, // trick so that next() works
+		in:        true,
+		await:     true,
+		errOffset: -1,
 	}
 
 	if o.Inline {
@@ -81,6 +85,9 @@ func Parse(r *parse.Input, o Options) (*AST, error) {
 
 	if p.err != nil {
 		offset := p.l.r.Offset() - len(p.data)
+		if 0 <= p.errOffset {
+			offset = p.errOffset
+		}
 		return nil, parse.NewError(buffer.NewReader(p.l.r.Bytes()), offset, p.err.Error())
 	} else if p.l.Err() != nil && p.l.Err() != io.EOF {
 		return nil, p.l.Err()
@@ -118,6 +125,15 @@ func (p *Parser) failMessage(msg string, args ...interface{}) {
 	if p.err == nil {
 		p.err = fmt.Errorf(msg, args...)
 		p.tt = ErrorToken
+	}
+}
+
+// failAt records an error at the given source offset instead of the current token.
+func (p *Parser) failAt(offset int, msg string, args ...interface{}) {
+	if p.err == nil {
+		p.err = fmt.Errorf(msg, args...)
+		p.tt = ErrorToken
+		p.errOffset = offset
 	}
 }
 
@@ -557,6 +573,40 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 				return
 			}
 		}
+	case AtToken:
+		// Decorators are only accepted before a class declaration (or an export
+		// wrapping one); any other statement position is an illegal decorator.
+		if !allowDeclaration {
+			p.fail("statement")
+			return
+		}
+		decorators, atOffset := p.parseDecorators()
+		if p.err != nil {
+			return
+		}
+		switch p.tt {
+		case ClassToken:
+			classDecl := p.parseClassDecl()
+			if classDecl != nil {
+				classDecl.Decorators = decorators
+			}
+			stmt = classDecl
+		case ExportToken:
+			exportStmt := p.parseExportStmt()
+			if p.err != nil {
+				return
+			}
+			if classDecl, ok := exportStmt.Decl.(*ClassDecl); ok {
+				classDecl.Decorators = append(decorators, classDecl.Decorators...)
+			} else {
+				p.failAt(atOffset, "decorators are only allowed on class declarations and class expressions")
+				return
+			}
+			stmt = &exportStmt
+		default:
+			p.failAt(atOffset, "decorators are only allowed on class declarations and class elements")
+			return
+		}
 	case ClassToken:
 		if !allowDeclaration {
 			p.fail("statement")
@@ -845,9 +895,39 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 		exportStmt.Decl = p.parseAsyncFuncDecl()
 	} else if p.tt == ClassToken {
 		exportStmt.Decl = p.parseClassDecl()
+	} else if p.tt == AtToken {
+		decorators, atOffset := p.parseDecorators()
+		if p.err != nil {
+			return
+		}
+		if p.tt == ClassToken {
+			exportStmt.Decl = p.parseClassDecl()
+		} else if p.tt == DefaultToken {
+			p.next()
+			exportStmt.Default = true
+			if p.tt != ClassToken {
+				p.failAt(atOffset, "expected class after decorators in export statement")
+				return
+			}
+			exportStmt.Decl = p.parseClassDecl()
+		} else {
+			p.failAt(atOffset, "decorators are only allowed on class declarations and class elements")
+			return
+		}
+		if classDecl, ok := exportStmt.Decl.(*ClassDecl); ok {
+			classDecl.Decorators = append(classDecl.Decorators, decorators...)
+		}
 	} else if p.tt == DefaultToken {
 		exportStmt.Default = true
 		p.next()
+		var decorators []*Decorator
+		var atOffset int
+		if p.tt == AtToken {
+			decorators, atOffset = p.parseDecorators()
+			if p.err != nil {
+				return
+			}
+		}
 		if p.tt == FunctionToken {
 			// hoistable declaration
 			exportStmt.Decl = p.parseFuncDecl()
@@ -863,7 +943,14 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 			}
 		} else if p.tt == ClassToken {
 			exportStmt.Decl = p.parseClassDecl()
+			if classDecl, ok := exportStmt.Decl.(*ClassDecl); ok {
+				classDecl.Decorators = append(classDecl.Decorators, decorators...)
+			}
 		} else {
+			if 0 < len(decorators) {
+				p.failAt(atOffset, "decorators are only allowed on class declarations and class elements")
+				return
+			}
 			exportStmt.Decl = p.parseExpression(OpAssign)
 		}
 	} else {
@@ -1008,6 +1095,86 @@ func (p *Parser) parseFunc(async, expr bool) (funcDecl *FuncDecl) {
 	return
 }
 
+// parseDecorators parses a consecutive sequence of decorators (@expression) at
+// the current position, preserving their source order and expression structure.
+// It returns the decorators and the offset of the first '@' (or -1 when there
+// is no decorator). Decorators are only meaningful before a class or class
+// element; callers validate the following grammar position.
+func (p *Parser) parseDecorators() (decorators []*Decorator, atOffset int) {
+	atOffset = -1
+	for p.tt == AtToken {
+		if atOffset < 0 {
+			atOffset = p.l.r.Offset() - len(p.data)
+		}
+		decorator := &Decorator{}
+		p.next() // consume '@'
+		if p.tt == ErrorToken && p.l.Err() == io.EOF {
+			// bare '@' at end of input: report at the '@' itself
+			p.failAt(atOffset, "unexpected @")
+			return decorators, atOffset
+		}
+		decorator.Expr = p.parseDecoratorExpression()
+		if p.err != nil {
+			return decorators, atOffset
+		}
+		decorators = append(decorators, decorator)
+	}
+	return
+}
+
+// parseDecoratorExpression parses the expression following a decorator '@'.
+// Per the TC39 decorators proposal the decorator expression is restricted to
+// a chain of identifiers, '.' property accesses and calls (DecoratorMemberExpression
+// and DecoratorCallExpression); an arbitrary expression is accepted only as the
+// parenthesized escape hatch @(expression). Stopping before '[' is what keeps a
+// following computed class element name (e.g. @dec ['x']() {}) unambiguous.
+func (p *Parser) parseDecoratorExpression() IExpr {
+	if p.tt == OpenParenToken {
+		// DecoratorParenthesizedExpression: @( Expression )
+		p.next()
+		expr := &GroupExpr{p.parseExpression(OpExpr)}
+		if p.err != nil {
+			return nil
+		}
+		if !p.consume("decorator expression", CloseParenToken) {
+			return nil
+		}
+		return expr
+	}
+
+	if !p.isIdentifierReference(p.tt) {
+		p.fail("decorator expression", IdentifierToken, OpenParenToken)
+		return nil
+	}
+	var left IExpr = p.scope.Use(p.data)
+	p.next()
+
+	for {
+		switch p.tt {
+		case DotToken:
+			p.next()
+			if !IsIdentifierName(p.tt) && p.tt != PrivateIdentifierToken {
+				p.fail("decorator expression", IdentifierToken)
+				return nil
+			}
+			if p.tt == PrivateIdentifierToken {
+				left = &DotExpr{left, p.scope.Use(p.data), OpMember, false}
+			} else {
+				left = &DotExpr{left, LiteralExpr{IdentifierToken, p.data}, OpMember, false}
+			}
+			p.next()
+		case OpenParenToken:
+			args := p.parseArguments()
+			if p.err != nil {
+				return nil
+			}
+			left = &CallExpr{left, args, OpCall, false}
+		default:
+			return left
+		}
+	}
+}
+
 func (p *Parser) parseClassDecl() (classDecl *ClassDecl) {
 	return p.parseAnyClass(false)
 }
@@ -1058,7 +1225,25 @@ func (p *Parser) parseAnyClass(expr bool) (classDecl *ClassDecl) {
 			break
 		}
 
-		classDecl.List = append(classDecl.List, p.parseClassElement())
+		decorators, atOffset := p.parseDecorators()
+		if p.err != nil {
+			return
+		}
+		element := p.parseClassElement()
+		if p.err != nil {
+			return
+		}
+		if element.StaticBlock != nil {
+			if 0 < len(decorators) {
+				p.failAt(atOffset, "decorators are not allowed on static class blocks")
+				return
+			}
+		} else if element.Method != nil {
+			element.Method.Decorators = decorators
+		} else {
+			element.Field.Decorators = decorators
+		}
+		classDecl.List = append(classDecl.List, element)
 	}
 	p.exitScope(parent)
 	return
@@ -1886,6 +2071,21 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 		if p.tt != InToken {
 			p.fail("relational expression", InToken)
 			return nil
+		}
+	case AtToken:
+		// In expression position a decorator can only prefix a class expression.
+		decorators, atOffset := p.parseDecorators()
+		if p.err != nil {
+			return nil
+		}
+		if p.tt != ClassToken {
+			p.failAt(atOffset, "decorators are only allowed on class declarations and class elements")
+			return nil
+		}
+		classDecl := p.parseClassExpr()
+		if classDecl != nil {
+			classDecl.Decorators = decorators
+			left = classDecl
 		}
 	default:
 		p.fail("expression")

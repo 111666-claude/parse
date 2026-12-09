@@ -180,13 +180,24 @@ func Walk(v IVisitor, n INode) {
 			Walk(v, n.Name)
 		}
 	case *MethodDecl:
+		for _, decorator := range n.Decorators {
+			Walk(v, decorator)
+		}
 		Walk(v, &n.Body)
 		Walk(v, &n.Params)
 		Walk(v, &n.Name)
 	case *Field:
+		for _, decorator := range n.Decorators {
+			Walk(v, decorator)
+		}
 		Walk(v, &n.Name)
 		Walk(v, n.Init)
+	case *Decorator:
+		Walk(v, n.Expr)
 	case *ClassDecl:
+		for _, decorator := range n.Decorators {
+			Walk(v, decorator)
+		}
 		if n.Name != nil {
 			Walk(v, n.Name)
 		}

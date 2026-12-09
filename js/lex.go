@@ -187,6 +187,9 @@ func (l *Lexer) Next() (TokenType, []byte) {
 	case '`':
 		l.templateLevels = append(l.templateLevels, l.level)
 		return l.consumeTemplateToken(), l.r.Shift()
+	case '@':
+		l.r.Move(1)
+		return AtToken, l.r.Shift()
 	case '#':
 		l.r.Move(1)
 		if l.consumeIdentifierToken() {

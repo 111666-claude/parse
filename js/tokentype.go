@@ -19,6 +19,7 @@ const (
 	TemplateEndToken
 	RegExpToken
 	PrivateIdentifierToken
+	AtToken // @ (TC39 class decorator)
 )
 
 // Numeric token values.
@@ -359,6 +360,8 @@ func (tt TokenType) Bytes() []byte {
 		return []byte("RegExp")
 	case PrivateIdentifierToken:
 		return []byte("PrivateIdentifier")
+	case AtToken:
+		return []byte("@")
 	case NumericToken:
 		return []byte("Numeric")
 	case DecimalToken:
